@@ -22,6 +22,7 @@ from app.routes.inbody import router as inbody_router
 from app.routes.jobs import router as jobs_router
 from app.routes.photos import router as photos_router
 from app.routes.pose_criteria import router as pose_criteria_router
+from app.routes.progress import router as progress_router
 from app.routes.routines import router as routines_router
 from app.routes.segmentation import router as segmentation_router
 from app.routes.sessions import router as sessions_router
@@ -100,6 +101,7 @@ for _router in (
     storage_router,
     inbody_router,
     analysis_router,
+    progress_router,
     routines_router,
     workout_logs_router,
     coach_chat_router,

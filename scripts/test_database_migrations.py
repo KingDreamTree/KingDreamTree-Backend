@@ -98,6 +98,7 @@ def main() -> None:
         assert flyway("migrate")["migrationsExecuted"] == 0
         assert int(sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';")) >= 18
         verify_auth_schema(sql)
+        sql((ROOT / "tests/sql/monthly_progress.sql").read_text(encoding="utf-8"))
         # Exercise generated prompt SQL with Flyway's default schema and an outer
         # transaction, including a failed activation that must preserve the old one.
         for content in ("synthetic v1", "synthetic v2"):

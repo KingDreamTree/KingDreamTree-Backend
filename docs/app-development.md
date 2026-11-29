@@ -1,5 +1,42 @@
 # 앱 개발 시작점과 자동 배포
 
+## 월별 변화 기록 작업 브랜치
+
+히스토리 소개용 오프라인 예시 DB는 [월별 시연 데이터](monthly-demo.md)를 따른다.
+실제 분석 결과와 구분해 `score_source=DEMO`로 표시하며 공유 DB에는 적용하지 않았다.
+
+`GET /api/v1/progress`는 인증된 사용자의 가장 최근 목표에 속한 월별 분석 기록을 날짜순으로
+반환한다. `target_session_id` 쿼리로 본인 소유의 다른 목표를 지정할 수 있다. 서로 다른
+목표를 한 그래프로 섞지 않는다. `GET /api/v1/progress/{record_id}`는 해당 기록의 저장된
+분석 결과와 새로 발급한 사진 URL을 반환한다. 조회 중 분석·사진 교체·세션 보관·루틴 변경은
+수행하지 않는다. 기존 Sapiens/VLM/점수·추천 코드는 수정하지 않았다.
+
+신규 `V20261129073528000000__add_monthly_progress.sql`은 별도 이력 테이블만 추가한다.
+기존 완료 분석 전체를 JSON snapshot으로 보존하고 날짜·원본 분석·목표·사진 ID를 연결한다.
+같은 계정/목표/달의 중복 등록과 다른 계정의 세션 연결을 DB 제약으로 막는다.
+사진이 삭제되어도 저장된 점수·총평은 유지하며, 사진은 표시할 수 없다고 안내한다.
+기존 활성 운동 세션과 루틴은 건드리지 않는다. 공유 DB에 이 작업을 적용하지 않았다.
+
+시연 데이터는 기존 분석을 먼저 완료한 후 등록한다. 생성 사진에 임의 점수나 총평을 넣지 않는다.
+다음 명령의 UUID는 실제 **분리된 개발 DB**의 본인 세션 ID로 지정한다.
+
+```bash
+python -m scripts.register_progress --target-session-id TARGET_UUID --session-id SEPTEMBER_UUID --measured-at 2026-09-01 --demo
+```
+
+기본 동작은 조회·검증만 한다. 동일 목표 이미지(저장된 이미지 바이트 기준), 같은 계정,
+DONE 결과를 확인한 뒤에만 등록 계획을 만든다. 10·11월도 각자 별도의 완료 분석을 지정한다.
+`--apply`를 추가해야 새 기록을 INSERT하며 이 시연 도구는 localhost의 로컬 Supabase에만
+쓰기를 허용한다. 공유/운영 DB에 대한 저장은 거절한다. 기존 기록을 upsert하거나 기존 세션을
+archive하지 않는다. 같은 사진의 다른 인코딩은 일치로 추정하지 않고 거절하므로 고정 목표
+사진의 저장 바이트를 재사용한다. DB 설정·토큰·실사진은 커밋하지 않는다.
+
+검증: `python -m unittest tests.test_progress`, `python scripts/check_api_docs.py --output tmp/openapi.json`.
+`python scripts/test_database_migrations.py`는 임시 PostgreSQL에서 전체 마이그레이션과
+`tests/sql/monthly_progress.sql`의 계정/중복/불완전 분석/사진 삭제 제약을 확인한다.
+Docker가 없는 환경에서는 in-memory PostgreSQL로 동일 SQL을 검증할 수 있으나 Flyway
+실행 검증을 대체하지 않는다. 현재 준비된 이미지 자산만으로 실제 분석 완료 데이터가 생기지는 않는다.
+
 2026-11-24부터 기존 EC2 인스턴스와 `api.refit.live`를 앱 개발용으로 재사용한다.
 
 ## 코드 기준점

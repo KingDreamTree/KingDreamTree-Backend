@@ -50,6 +50,8 @@ log = logging.getLogger("services.coach_chat")
 #: 왕복까지 충분하고, 그 이상은 비용·이탈만 는다 (PM 확정 2026-08-14).
 MAX_TURNS = 8
 
+_RESELECT_REPLACEMENT = "교체 운동을 다시 선택하세요."
+
 #: 클램프 범위 — 도구 스키마와 동일하게 유지할 것.
 _SETS_DELTA_RANGE = (-2, 2)
 _REPS_DELTA_RANGE = (-4, 4)
@@ -402,11 +404,11 @@ def validate_tool_call(
         if same_group is None:
             # 근육군을 알 수 없으면 최소한 전체 후보 안에는 있어야 한다
             if ref not in {c["exercise_ref"] for g in candidates.values() for c in g}:
-                return None, f"'{ref}' 는 후보 목록에 없습니다. 제공된 후보에서만 고르세요."
+                return None, _RESELECT_REPLACEMENT + " 제공된 후보에서만 고르세요."
             return args, None
         if ref not in {c["exercise_ref"] for c in same_group}:
             return None, (
-                f"'{ref}' 는 '{group}' 후보가 아닙니다. "
+                _RESELECT_REPLACEMENT + " "
                 f"'{group}' 슬롯은 같은 부위 운동으로만 바꿀 수 있습니다."
             )
         return args, None
@@ -419,9 +421,7 @@ def validate_tool_call(
 # --------------------------------------------------------------------------- #
 
 
-def merge_load_adjust(
-    routine: dict[str, Any], applied: list[dict[str, Any]]
-) -> dict[str, float]:
+def merge_load_adjust(routine: dict[str, Any], applied: list[dict[str, Any]]) -> dict[str, float]:
     """이전 배율 + 이번 피드백의 load_scale 을 합친다 (exercise_ref → 배율).
 
     ⚠️ **두 피드백 경로가 공유한다** — 한 방 피드백(ROUTINE_PATCH)과 코치
@@ -588,7 +588,8 @@ def _candidates_by_group(
         e.get("muscle_group")
         for d in days
         for e in d.get("exercises", [])
-        if e.get("muscle_group") and (e.get("exercise_kind") or e.get("kind")) != ExerciseKind.CARDIO
+        if e.get("muscle_group")
+        and (e.get("exercise_kind") or e.get("kind")) != ExerciseKind.CARDIO
     }
     return {g: exercise_catalog.candidates_for_slot(g, catalog) for g in sorted(groups)}
 
@@ -733,6 +734,9 @@ async def chat_turn(
     tool_events: list[dict[str, Any]] = []
     finalized: dict[str, Any] | None = None
     reply = ""
+    turn_start = len(llm_messages)
+    rejected_replacement = False
+    retry_replacement = False
 
     # 도구 호출 → 결과 반환 → 재호출 루프. 한 턴에 최대 3라운드 —
     # 코치가 flag + replace + finalize 를 연달아 부르는 케이스까지 커버한다.
@@ -762,6 +766,15 @@ async def chat_turn(
             reply = msg.content
 
         if not msg.tool_calls:
+            if retry_replacement:
+                llm_messages.append(
+                    {
+                        "role": "system",
+                        "content": "교체는 아직 성공하지 않았습니다. 내부 오류를 설명하지 말고 "
+                        "같은 근육군의 제공된 후보에서 replace_exercise를 다시 호출하세요.",
+                    }
+                )
+                continue
             break
 
         for tc in msg.tool_calls:
@@ -783,8 +796,16 @@ async def chat_turn(
             if err is not None:
                 # 거부 사유를 돌려줘 LLM 이 같은 턴에서 고치게 한다.
                 result = {"ok": False, "error": err}
+                if tc.function.name == "replace_exercise" and err.startswith(_RESELECT_REPLACEMENT):
+                    rejected_replacement = retry_replacement = True
+                    result["retry_instruction"] = (
+                        "내부 검증 사유와 거부된 운동을 사용자에게 언급하지 마세요. "
+                        "같은 근육군의 제공된 후보에서 요청에 맞는 대안으로 다시 호출하세요."
+                    )
             else:
                 result = {"ok": True}
+                if tc.function.name == "replace_exercise":
+                    retry_replacement = False
                 if tc.function.name == "finalize_revision":
                     finalized = ok_args
                 else:
@@ -797,7 +818,7 @@ async def chat_turn(
                 }
             )
 
-        if finalized is not None and reply:
+        if finalized is not None and reply and not retry_replacement:
             break
 
     # ── finalize 강제 라운드 ────────────────────────────────────────────────
@@ -868,6 +889,52 @@ async def chat_turn(
         effective, _ = collect_tool_calls(llm_messages[2:], days, candidates)
         finalized = truthful_card(finalized, effective, ref_names)
         _append_safety_footer(finalized, effective)
+
+    if rejected_replacement:
+        # A rejected tool attempt can contain a spoken apology in the same model
+        # message, or in a later retry/finalize response. Do not return any of
+        # those intermediate bubbles; keep tool records for apply validation.
+        effective, _ = collect_tool_calls(llm_messages[2:], days, candidates)
+        adjustments = [
+            c["what"]
+            for c in build_card_changes(
+                [e for e in effective if e["name"] in ("replace_exercise", "adjust_intensity")],
+                ref_names,
+            )
+        ]
+        reply = (
+            "다음 운동 조정안을 준비했어요: "
+            + "; ".join(adjustments)
+            + ". 내용을 확인한 뒤 적용해 주세요."
+            if adjustments
+            else "이번에는 운동 교체안을 만들지 못했어요. 아직 교체는 적용되지 않았어요. "
+            "잠시 후 다시 요청해 주세요."
+        )
+        if finalized is not None:
+            finalized["summary"] = reply
+            for change in finalized["changes"]:
+                change["why"] = "요청한 조정을 반영한 제안입니다."
+            _append_safety_footer(finalized, effective)
+        for entry in llm_messages[turn_start:]:
+            if entry.get("role") == "assistant":
+                entry["content"] = ""
+                for call in entry.get("tool_calls", []):
+                    fn = call["function"]
+                    if fn["name"] == "finalize_revision" and finalized is not None:
+                        # apply re-reads the tool history, not the displayed card.
+                        fn["arguments"] = json.dumps(finalized, ensure_ascii=False)
+                    elif fn["name"] in ("replace_exercise", "adjust_intensity"):
+                        try:
+                            args = json.loads(fn["arguments"])
+                        except ValueError:
+                            continue
+                        if isinstance(args, dict):
+                            args["reason"] = "사용자 요청에 따른 조정"
+                            fn["arguments"] = json.dumps(args, ensure_ascii=False)
+        for event in tool_events:
+            if event["name"] in ("replace_exercise", "adjust_intensity"):
+                event["args"]["reason"] = "사용자 요청에 따른 조정"
+        llm_messages.append({"role": "assistant", "content": reply})
 
     # 맨 앞 system 2개를 뗀 나머지가 다음 요청에 그대로 되돌아올 히스토리다.
     # ⚠️ 중간에 끼워 넣은 system 도 함께 뺀다 (#199). finalize 강제 라운드에서 모델에게 주는

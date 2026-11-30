@@ -33,6 +33,10 @@ jobs:
         env:
           PHOTO_PIPELINE: storage
         run: python -m unittest discover -s tests -p test_storage_photos.py
+      - name: Test analysis and coach feedback regressions without external services
+        env:
+          PHOTO_PIPELINE: storage
+        run: python -m unittest discover -s tests -p test_app_feedback.py
       - name: Verify Swagger and export OpenAPI without external services
         env:
           PHOTO_PIPELINE: storage

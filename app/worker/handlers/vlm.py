@@ -617,7 +617,9 @@ def _diagnose_overall(job: dict[str, Any]) -> dict[str, Any]:
     #    루틴 로직은 건드리지 않는다 — 여기서는 **설명에 쓸 근거**를 미리 얻는 것뿐이다.
     # ⚠️ "감량이 먼저인가 근력이 먼저인가"는 체성분 판단이라 사진으로 할 수 없다.
     #    이미 체지방률로 판정하는 규칙이 있으므로 그 결과를 승계한다.
-    mode_info = routine_mode.decide_mode(inbody)
+    # _inbody_for returns the nested prompt payload; mode selection consumes
+    # the same flat body measurements as ROUTINE_GEN.
+    mode_info = routine_mode.decide_mode(inbody.get("body") if inbody is not None else None)
     direction = scoring.decide_direction(
         mode_info, overall_input, blocked_count=len(rows) - len(done)
     )

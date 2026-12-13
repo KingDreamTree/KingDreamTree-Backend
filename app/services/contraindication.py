@@ -2,9 +2,8 @@
 
 ━━ 왜 코드가 또 하는가 (LLM 이 이미 지시받았는데) ━━
 
-F12 프롬프트는 "통증 부위에 부담을 주는 운동은 replace_exercise 로 바꿔라"고
-지시한다. 하지만 그건 **지시일 뿐 보장이 아니다.** LLM 이 금기만 등록하고
-운동은 안 건드리는 경우가 실제로 나오고, 그러면 이런 상태가 된다:
+코치는 주의 부위를 등록하고, 서버는 기존 운동에 그 제약을 적용한다.
+제약을 기록만 하고 루틴에 반영하지 않으면 이런 상태가 된다:
 
     사용자: "스쿼트 할 때 무릎이 아팠어요"
     시스템: 무릎 → 주의 부위 등록 ✓
@@ -13,22 +12,20 @@ F12 프롬프트는 "통증 부위에 부담을 주는 운동은 replace_exercis
 금기가 **기록만 되고 운동에 반영되지 않는** 것은 안전에 직결되고, 화면에는
 "주의 부위 등록됨" 배지가 떠서 처리된 것처럼 보인다. 그래서 더 위험하다.
 
-이 모듈은 LLM 이 놓친 부분만 **사후에** 메꾼다. 진단·선택 로직과 같은 원칙이다 —
-판단은 LLM 이, 보장은 코드가.
+등록된 제외 대상은 모델이 해당 운동을 이미 조정했더라도 제거한다.
 
 ━━ 무엇을 하고, 무엇을 하지 않는가 ━━
 
     WARN   → 해당 근육군 운동 세트 -1 (최소 1)     볼륨을 줄여 부하를 낮춘다
-    BLOCK  → 해당 근육군 운동 제거                  그 부위를 아예 쓰지 않는다
+    BLOCK  → 해당 근육군 근력 운동 제거 (교체·강도 조정보다 우선)
 
 ⚠️ **대체 운동을 고르지 않는다.** "이 운동이 무릎에 더 안전하다"는 판단은
    근거 있는 주장이 필요한데 카탈로그에는 그 정보가 없다. 대체는 LLM 이 후보
    목록을 보고 하는 일이고, 여기는 그게 실패했을 때의 바닥이다. 바닥은
    **덜 하게 만드는 것**까지만 한다 — 없는 근거로 종목을 갈아끼우지 않는다.
 
-⚠️ **Day 를 비우지 않는다.** BLOCK 이라도 그 Day 운동이 전부 해당 근육군이면
-   (예: 하체 Day + 무릎 BLOCK) 하나는 1세트로 남긴다. 빈 Day 가 저장되면
-   화면에 아무것도 없는 날이 뜨고, 사용자는 이유를 알 수 없다.
+모든 운동이 제외되면 Day 순서는 보존하고 휴식일로 저장한다.
+앱의 휴식 안내는 조회 시점에만 붙인다.
 
 ⚠️ **유산소는 건드리지 않는다.** sets 가 없고 duration_min 으로 처방되며,
    CUT 모드에서 감량의 핵심이라 통증 부위와 무관하게 유지하는 편이 낫다.
@@ -74,7 +71,7 @@ JOINT_GROUPS: dict[str, frozenset[str]] = {
 #:
 #: ⚠️ 관절과 달리 **그 근육군만** 제한한다. 관절은 여러 근육군이 함께 부하를
 #:    받으므로 넓게 잡지만(JOINT_GROUPS 주석), 근육통은 그 근육이 원인이라
-#:    넓히면 "빈 Day 를 만들지 않는다" 규칙과 충돌할 만큼 과하게 깎인다.
+#:    넓히면 관련 없는 운동까지 과하게 깎인다.
 #:    예외는 허벅지처럼 앞뒤를 구분하지 않고 말하는 부위뿐이다.
 MUSCLE_GROUPS: dict[str, frozenset[str]] = {
     "가슴": frozenset({"가슴"}),
@@ -134,6 +131,7 @@ _ALIASES: dict[str, str] = {
 }
 
 _BLOCK, _WARN = "BLOCK", "WARN"
+REST_TITLE = "휴식일"
 
 
 def normalize_part(body_part: str) -> str | None:
@@ -176,8 +174,20 @@ def affected_groups(contraindications: list[dict[str, Any]]) -> dict[str, str]:
     return out
 
 
+def blocked_slots(days: list[dict], restrictions: list[dict]) -> set[tuple[int, str]]:
+    """제외 대상은 운동명 변경 전에 식별한다. 다른 날의 같은 이름은 별개다."""
+    groups = affected_groups(restrictions)
+    return {
+        (day["day_order"], ex["name"])
+        for day in days
+        for ex in day.get("exercises", [])
+        if groups.get(ex.get("muscle_group")) == _BLOCK
+        and (ex.get("exercise_kind") or ex.get("kind")) != ExerciseKind.CARDIO
+    }
+
+
 def _llm_touched(applied: list[dict[str, Any]]) -> set[tuple[int, str]]:
-    """LLM 이 이미 손댄 (day_order, 운동명) 집합. 여기는 건드리지 않는다."""
+    """WARN에서 세트를 중복 차감하지 않기 위한 (day_order, 운동명) 집합."""
     touched: set[tuple[int, str]] = set()
     for change in applied or []:
         args = change.get("args") or {}
@@ -224,7 +234,11 @@ def enforce(
             severity = groups.get(group)
             is_cardio = (ex.get("exercise_kind") or ex.get("kind")) == ExerciseKind.CARDIO
 
-            if severity is None or is_cardio or (order, ex.get("name")) in touched:
+            if (
+                severity is None
+                or is_cardio
+                or (severity == _WARN and (order, ex.get("name")) in touched)
+            ):
                 kept.append(ex)
                 continue
 
@@ -252,25 +266,10 @@ def enforce(
                     )
             kept.append(ex)
 
-        # ⚠️ Day 를 비우지 않는다 — 전부 BLOCK 이면 하나는 1세트로 남긴다.
-        if dropped and not kept:
-            survivor = dropped.pop(0)
-            if survivor.get("sets"):
-                survivor["sets"] = 1
-            enforced.append(
-                {
-                    "function": "enforce_contraindication",
-                    "args": {
-                        "day_order": order,
-                        "exercise_name": survivor.get("name"),
-                        "muscle_group": survivor.get("muscle_group"),
-                        "severity": _BLOCK,
-                        "sets_after": survivor.get("sets"),
-                        "reason": "이 날 운동이 모두 주의 부위와 관련돼 최소량만 남겼습니다.",
-                    },
-                }
-            )
-            kept.append(survivor)
+        if dropped:
+            day["estimated_duration_min"] = None
+            # 기존 제목에 제외된 부위가 남지 않도록, 일부만 남으면 앱이 부위명을 조합한다.
+            day["title"] = None if kept else REST_TITLE
 
         for ex in dropped:
             enforced.append(
@@ -291,7 +290,7 @@ def enforce(
 
     if enforced:
         log.warning(
-            "금기 강제 적용 %d건 — LLM 이 처리하지 않은 운동 (%s)",
+            "금기 강제 적용 %d건 (%s)",
             len(enforced),
             ", ".join(sorted(groups)),
         )

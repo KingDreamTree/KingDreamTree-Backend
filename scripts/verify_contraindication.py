@@ -103,9 +103,9 @@ def rule_block_removes() -> None:
     check("제외 기록에 removed 표기", any(c["args"].get("removed") for c in enforced))
 
 
-def rule_never_empties_a_day() -> None:
-    """전부 BLOCK 대상이어도 Day 를 비우지 않는다 — 빈 날은 화면에서 설명이 안 된다."""
-    print("\n[Day 를 비우지 않는다]")
+def rule_rest_day() -> None:
+    """전부 BLOCK이면 운동 없이 순서만 보존한다."""
+    print("\n[전체 제외 시 휴식일]")
     legs_only = [
         {
             "day_order": 1,
@@ -117,8 +117,8 @@ def rule_never_empties_a_day() -> None:
     ]
     days, enforced = enforce(legs_only, [{"body_part": "무릎", "severity": "BLOCK"}], [])
     left = days[0]["exercises"]
-    check("Day 가 비지 않음", len(left) >= 1, f"{len(left)}개")
-    check("남은 운동은 최소 볼륨(1세트)", left[0]["sets"] == 1, str(left[0]["sets"]))
+    check("차단된 종목을 남기지 않음", not left, f"{len(left)}개")
+    check("휴식일과 제외 이력", days[0]["title"] == "휴식일" and len(enforced) == 2)
 
 
 def rule_respects_llm_work() -> None:
@@ -235,7 +235,7 @@ def main() -> int:
     rule_muscle_pain_is_applied()
     rule_warn_reduces_volume()
     rule_block_removes()
-    rule_never_empties_a_day()
+    rule_rest_day()
     rule_respects_llm_work()
     rule_part_name_normalization()
     rule_severity_precedence()

@@ -8,7 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from app.services import coach_chat, inbody_repo, routine_mode
+from app.routes import coach_chat as coach_routes
+from app.routes.routines import _day_dto
+from app.schemas.coach import CoachApplyRequest, CoachChatResponse
+from app.services import coach_chat, contraindication, inbody_repo, routine_mode
 from app.worker.handlers import vlm as handler
 
 
@@ -130,7 +133,7 @@ class CoachRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.final = {"summary": "기존 로우 후보 검증 실패를 처리했습니다", "changes": []}
         self.leak = "죄송합니다, 거부된 운동은 후보 목록에 없습니다."
 
-    async def run_turn(self, replies, messages=None):
+    async def run_turn(self, replies, messages=None, restrictions=None):
         snapshots = []
         iterator = iter(replies)
 
@@ -149,7 +152,7 @@ class CoachRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 messages=messages or [{"role": "user", "content": "부드러운 동작으로 바꿔주세요"}],
                 day=self.day,
                 days=[self.day],
-                contraindications=[],
+                contraindications=restrictions or [],
                 catalog=self.candidates["등"],
             )
         self.assertIn("후보 목록", snapshots[0][1]["content"])
@@ -218,6 +221,121 @@ class CoachRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["finalized"]["changes"]), 1)
         self.assertIn("주의", result["finalized"]["changes"][0]["what"])
         self.assertIn("상담", result["finalized"]["summary"])
+        self.assert_no_internal_bubbles(result)
+
+    async def test_block_takes_priority_over_failed_replacement_and_round_trips(self):
+        flag = {"body_part": "어깨", "severity": "BLOCK", "reason": "통증으로 중단"}
+        result, snapshots = await self.run_turn(
+            [response(self.leak, ("replace_exercise", self.bad), ("flag_contraindication", flag))],
+            [
+                {"role": "user", "content": "어깨가 좀 아팠어요"},
+                {"role": "assistant", "content": "운동을 멈출 정도였나요?"},
+                {"role": "user", "content": "운동을 멈췄어요"},
+            ],
+        )
+        self.assertEqual(len(snapshots), 1)
+        dto = CoachChatResponse(**result)
+        self.assertEqual(dto.turn, 2)
+        self.assertIn("어깨", dto.reply)
+        self.assertNotIn("교체", dto.model_dump_json())
+        self.assertIn("휴식일", dto.finalized.changes[0]["what"])
+        self.assertIn("기존 로우", dto.finalized.changes[0]["why"])
+        self.assertEqual(dto.finalized.summary.count("상담"), 1)
+        self.assertEqual([e["name"] for e in dto.tool_events], ["flag_contraindication"])
+        body = CoachApplyRequest(messages=dto.messages)
+        calls, saved = coach_chat.collect_tool_calls(body.messages, [self.day], self.candidates)
+        self.assertEqual(saved, dto.finalized.model_dump())
+        self.assertEqual(calls, dto.tool_events)
+
+        # 실제 적용 라우트까지 통과시키되 DB와 카탈로그는 합성 데이터로 대체한다.
+        old, new = uuid4(), uuid4()
+        routine = {"month_routine_id": old, "exercise_days_per_week": 1, "version": 1}
+        with (
+            patch.object(coach_routes, "_active_routine_or_404", return_value=routine),
+            patch.object(coach_routes, "_merge_contraindications"),
+            patch.object(coach_routes, "_load_contraindications", return_value=[flag]),
+            patch.object(coach_routes.exercise_catalog, "load_catalog", return_value=[]),
+            patch.object(coach_chat, "_candidates_by_group", return_value=self.candidates),
+            patch.object(coach_routes, "routine_repo") as repo,
+        ):
+            repo.list_days.return_value = [self.day]
+            repo.create_routine.return_value = {"month_routine_id": new, "version": 2}
+            result = await coach_routes.apply({"session_id": str(uuid4())}, body)
+        self.assertTrue(result.applied_changes[0]["args"]["removed"])
+        self.assertEqual(result.version, 2)
+        self.assertIn("운동 제외", repo.create_revision.call_args.args[1]["interpretation"])
+        day = repo.replace_days.call_args.args[1][0]
+        self.assertEqual(day["exercises"], [])
+        self.assertEqual(day["title"], "휴식일")
+        (item,) = _day_dto(day).exercises
+        self.assertIn("쉬어요", item.name)
+        self.assertIsNone(item.sets)
+        self.assertIsNone(item.exercise_ref)
+        self.assertFalse(day["exercises"])
+        self.assertFalse(_day_dto({"day_order": 2, "exercises": []}).exercises)
+
+    async def test_block_drops_conflicting_valid_tools_but_keeps_other_groups(self):
+        self.day["exercises"].append({"name": "스쿼트", "sets": 3, "muscle_group": "대퇴사두"})
+        flag = {"body_part": "어깨", "severity": "BLOCK"}
+        adjust = {"day_order": 1, "exercise_name": "기존 로우", "sets_delta": 1}
+        result, _ = await self.run_turn(
+            [
+                response(
+                    self.leak,
+                    ("flag_contraindication", flag),
+                    ("replace_exercise", self.good),
+                    ("adjust_intensity", adjust),
+                    ("adjust_intensity", {**adjust, "exercise_name": "스쿼트", "sets_delta": -1}),
+                    ("finalize_revision", self.final),
+                )
+            ]
+        )
+        self.assertEqual(len(result["tool_events"]), 2)
+        self.assertNotIn("대체 로우", str(result["finalized"]))
+        self.assertIn("스쿼트", str(result["finalized"]))
+        self.assertNotIn("휴식일", str(result["finalized"]))
+        calls, _ = coach_chat.collect_tool_calls(result["messages"], [self.day], self.candidates)
+        # 이전 대화가 상충하는 조정을 다시 보내도 BLOCK 우선.
+        calls.append({"name": "adjust_intensity", "args": adjust})
+        days, applied = coach_chat.plan_revision([self.day], calls, [], [flag])
+        self.assertEqual(len(applied), 2)
+        self.assertEqual([(e["name"], e["sets"]) for e in days[0]["exercises"]], [("스쿼트", 2)])
+
+    async def test_existing_block_and_repeated_application(self):
+        flag = {"body_part": "어깨", "severity": "BLOCK"}
+        result, _ = await self.run_turn(
+            [response(self.leak, ("replace_exercise", self.good))], restrictions=[flag]
+        )
+        self.assertNotIn("교체", result["reply"])
+        self.assertEqual(result["tool_events"], [])
+        days, changes = contraindication.enforce(
+            [self.day],
+            [flag],
+            [
+                {
+                    "function": "adjust_intensity",
+                    "args": {"day_order": 1, "exercise_name": "기존 로우"},
+                }
+            ],
+        )
+        self.assertTrue(changes[0]["args"]["removed"])
+        self.assertEqual(contraindication.enforce(days, [flag]), (days, []))
+
+    async def test_block_without_matching_exercise_does_not_claim_removal(self):
+        flag = {"body_part": "무릎", "severity": "BLOCK"}
+        result, _ = await self.run_turn([response("", ("flag_contraindication", flag))])
+        self.assertIn("주의 부위 등록", result["finalized"]["changes"][0]["what"])
+        self.assertNotIn("제외", str(result["finalized"]["changes"]))
+        self.assertIn("변경되지 않아요", result["finalized"]["summary"])
+
+    async def test_warn_and_rejected_replacement_preview_reduced_sets(self):
+        flag = {"body_part": "어깨", "severity": "WARN"}
+        result, _ = await self.run_turn(
+            [response(self.leak, ("flag_contraindication", flag), ("replace_exercise", self.bad))]
+        )
+        self.assertIn("2세트", result["finalized"]["changes"][0]["what"])
+        self.assertNotIn("제외", result["reply"])
+        self.assertNotIn("교체", result["reply"])
         self.assert_no_internal_bubbles(result)
 
     async def test_ambiguous_original_exercise_still_asks_user(self):

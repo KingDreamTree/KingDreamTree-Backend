@@ -271,6 +271,8 @@ def _interpretation(
        LLM 이 직접 쓴 산문이 있으면 그건 존중하고, 없을 때만 적용 결과로 요약한다.
     """
     prose = result.get("llm_message")
+    if any(c.get("args", {}).get("removed") for c in applied):
+        return routine.summarize_applied(applied, added)
     if isinstance(prose, str) and prose.strip():
         return prose.strip()
     return routine.summarize_applied(applied, added)
@@ -338,8 +340,6 @@ def _patch(job: dict[str, Any]) -> dict[str, Any]:
             continue
         validated.append({"name": name, "args": ok_args})
 
-    routine_calls = [c for c in validated if c["name"] != "flag_contraindication"]
-
     # 금기는 세션 단위로 누적한다 (revision 에는 이번 회차 증분만).
     added = result["contraindications_added"]
     if added:
@@ -348,15 +348,8 @@ def _patch(job: dict[str, Any]) -> dict[str, Any]:
             "session_id", str(session_id)
         ).execute()
 
-    by_ref = {c["exercise_ref"]: c for c in catalog}
-    new_days, applied = coach_chat.apply_changes_to_days(days, routine_calls, by_ref)
-
-    # ⚠️ 금기 강제는 **조기 반환보다 앞에** 있어야 한다. LLM 이 금기만 등록하고
-    #    운동을 안 건드리면 routine_calls 가 비는데, 그게 바로 통증이 기록만 되고
-    #    루틴에 반영되지 않는 누수 경로다. 여기서 걸러야 새 버전이 만들어진다.
     merged_cx = existing + [a for a in added if a not in existing]
-    new_days, enforced = contraindication.enforce(new_days, merged_cx, applied)
-    applied = applied + enforced
+    new_days, applied = coach_chat.plan_revision(days, validated, catalog, merged_cx)
 
     if not applied:
         # 적용할 루틴 변경이 없다 — 버전을 만들지 않고 이력만 남긴다.

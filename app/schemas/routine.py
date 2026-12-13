@@ -81,7 +81,10 @@ class RoutineDayDto(BaseModel):
     day_order: int = Field(description="주기 내 순서 (1..N). 요일 아님")
     title: str | None = None
     estimated_duration_min: int | None = None
-    exercises: list[ExerciseDto] = Field(default_factory=list)
+    exercises: list[ExerciseDto] = Field(
+        default_factory=list,
+        description="휴식일에는 운동 ID·세트·횟수 없이 휴식 안내 카드 한 건만 표시합니다.",
+    )
 
 
 class RoutineProgressDto(BaseModel):

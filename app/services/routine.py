@@ -634,7 +634,12 @@ def summarize_applied(applied: list[dict], contraindications_added: list[dict]) 
 
     금기는 changes 에 안 들어가므로(세션에 누적) 여기서 따로 세어 준다.
     """
-    labels = [_CHANGE_LABELS.get(c["function"], c["function"]) for c in applied]
+    labels = [
+        "주의 부위 운동 제외"
+        if c.get("args", {}).get("removed")
+        else _CHANGE_LABELS.get(c["function"], c["function"])
+        for c in applied
+    ]
     if contraindications_added:
         labels = ["금기 등록"] + labels
     if not labels:

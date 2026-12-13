@@ -36,8 +36,9 @@ from app.schemas.coach import (
     FinalizedCard,
 )
 from app.schemas.enums import DomainStatus, GenerationType
-from app.services import coach_chat, contraindication, exercise_catalog, routine_repo
+from app.services import coach_chat, exercise_catalog, routine_repo
 from app.services.db import get_client
+from app.services.routine import summarize_applied
 
 log = logging.getLogger("routes.coach_chat")
 
@@ -215,21 +216,13 @@ async def apply(session: OwnedSession, body: CoachApplyRequest) -> CoachApplyRes
     if finalized is None:
         raise invalid_request("대화가 아직 마무리되지 않았습니다 (finalize 없음).")
 
-    routine_calls = [c for c in calls if c["name"] != "flag_contraindication"]
     flags = [c["args"] for c in calls if c["name"] == "flag_contraindication"]
     added = [{"body_part": f["body_part"], "severity": f["severity"]} for f in flags]
     _merge_contraindications(session_id, added)  # 멱등 — chat 때 이미 넣었어도 중복 안 됨
 
-    by_ref = {c["exercise_ref"]: c for c in catalog}
-    new_days, applied = coach_chat.apply_changes_to_days(days, routine_calls, by_ref)
-
-    # ⚠️ 금기 강제는 **조기 반환보다 앞에** 있어야 한다. LLM 이 금기만 등록하고
-    #    운동을 안 건드리면 routine_calls 가 비는데, 그게 바로 통증이 기록만 되고
-    #    루틴에 반영되지 않는 누수 경로다. 여기서 걸러야 새 버전이 만들어진다.
-    new_days, enforced = contraindication.enforce(
-        new_days, _load_contraindications(session_id), applied
+    new_days, applied = coach_chat.plan_revision(
+        days, calls, catalog, _load_contraindications(session_id)
     )
-    applied = applied + enforced
 
     if not applied:
         # 루틴 변경이 없다 — 버전을 만들지 않고 이력만 남긴다.
@@ -288,7 +281,11 @@ async def apply(session: OwnedSession, body: CoachApplyRequest) -> CoachApplyRes
         new_id,
         {
             "previous_month_routine_id": str(month_routine_id),
-            "interpretation": finalized.get("summary"),
+            "interpretation": (
+                summarize_applied(applied, added)
+                if any(c["args"].get("removed") for c in applied)
+                else finalized.get("summary")
+            ),
             "changes": applied,
             "contraindications_added": added,
             "raw_response": {"conversation": body.messages, "source": "COACH_CHAT"},

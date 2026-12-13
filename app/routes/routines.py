@@ -19,7 +19,7 @@ from fastapi import APIRouter, Path, status
 
 from app.deps import OwnedSession, UserId
 from app.errors import not_found
-from app.schemas.enums import DomainStatus, GenerationType, JobKind
+from app.schemas.enums import GenerationType, JobKind
 from app.schemas.routine import (
     ExerciseDto,
     RoutineCreateRequest,
@@ -30,7 +30,7 @@ from app.schemas.routine import (
     RoutineVersionItem,
     TodayRoutineResponse,
 )
-from app.services import inbody_repo, routine_repo
+from app.services import contraindication, inbody_repo, routine_repo
 from app.services.routine import DISCLAIMER
 from app.worker import queue
 
@@ -38,11 +38,21 @@ router = APIRouter(tags=["routines"])
 
 
 def _day_dto(day: dict) -> RoutineDayDto:
+    exercises = [ExerciseDto(**e) for e in day.get("exercises", [])]
+    if not exercises and day.get("title") == contraindication.REST_TITLE:
+        # 기존 앱은 빈 목록에서 진행을 막는다. 저장/코칭 대상이 아닌 표시 전용 카드.
+        exercises.append(
+            ExerciseDto(
+                order_index=1,
+                name="오늘은 운동 없이 쉬어요",
+                note="주의 부위와 관련된 운동을 모두 제외했어요. 휴식 후 완료를 눌러 다음 순서로 넘어가세요.",
+            )
+        )
     return RoutineDayDto(
         day_order=day["day_order"],
         title=day.get("title"),
         estimated_duration_min=day.get("estimated_duration_min"),
-        exercises=[ExerciseDto(**e) for e in day.get("exercises", [])],
+        exercises=exercises,
     )
 
 

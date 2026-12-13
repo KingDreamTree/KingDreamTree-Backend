@@ -36,11 +36,12 @@ import copy
 import json
 import logging
 from typing import Any
+from uuid import uuid4
 
 from app.config import settings
 from app.prompts.coach_chat import TOOLS, build_context
 from app.schemas.enums import ExerciseKind
-from app.services import exercise_catalog, prompt_store
+from app.services import contraindication, exercise_catalog, prompt_store
 from app.services.routine_templates import slot_sets_cap
 
 log = logging.getLogger("services.coach_chat")
@@ -408,8 +409,7 @@ def validate_tool_call(
             return args, None
         if ref not in {c["exercise_ref"] for c in same_group}:
             return None, (
-                _RESELECT_REPLACEMENT + " "
-                f"'{group}' 슬롯은 같은 부위 운동으로만 바꿀 수 있습니다."
+                _RESELECT_REPLACEMENT + f" '{group}' 슬롯은 같은 부위 운동으로만 바꿀 수 있습니다."
             )
         return args, None
 
@@ -513,6 +513,124 @@ def apply_changes_to_days(
             applied.append({"function": name, "args": args})
 
     return out, applied
+
+
+def _allowed_calls(calls: list[dict], blocked: set[tuple[int, str]]) -> list[dict]:
+    """이미 제외될 운동의 교체·조정은 배지, 적용 이력, 중량 승계에서 모두 뺀다."""
+    return [call for call in calls if (key := _call_key(call)) is None or key[1:] not in blocked]
+
+
+def plan_revision(
+    days: list[dict], calls: list[dict], catalog: list[dict], restrictions: list[dict]
+) -> tuple[list[dict], list[dict]]:
+    """제안 미리보기와 실제 적용에 같은 순서로 제약을 적용한다."""
+    allowed = _allowed_calls(calls, contraindication.blocked_slots(days, restrictions))
+    routine_calls = [c for c in allowed if c["name"] != "flag_contraindication"]
+    by_ref = {e["exercise_ref"]: e for e in catalog}
+    changed, applied = apply_changes_to_days(days, routine_calls, by_ref)
+    changed, enforced = contraindication.enforce(changed, restrictions, applied)
+    return changed, applied + enforced
+
+
+def _record_tools(history: list[dict], calls: list[dict]) -> None:
+    """기존 앱이 [적용] 때 다시 보낼 검증된 도구 호출만 기록한다."""
+    tools = [
+        {
+            "type": "function",
+            "id": f"call_{uuid4().hex}",
+            "function": {
+                "name": call["name"],
+                "arguments": json.dumps(call["args"], ensure_ascii=False),
+            },
+        }
+        for call in calls
+    ]
+    history.append({"role": "assistant", "content": "", "tool_calls": tools})
+    history.extend(
+        {"role": "tool", "tool_call_id": tc["id"], "content": '{"ok": true}'} for tc in tools
+    )
+
+
+def _restriction_response(
+    messages: list[dict],
+    events: list[dict],
+    days: list[dict],
+    catalog: list[dict],
+    candidates: dict,
+    restrictions: list[dict],
+    ref_names: dict,
+    turn: int,
+) -> dict:
+    """통증으로 조정할 때는 서버가 실제 적용할 계획으로 대화를 마친다."""
+    flags = [e["args"] for e in events if e["name"] == "flag_contraindication"]
+    restrictions = [*restrictions, *flags]
+    allowed = _allowed_calls(events, contraindication.blocked_slots(days, restrictions))
+    # 실패한 시도나 모순된 중간 발화는 남기지 않는다.
+    history = list(messages)
+    if allowed:
+        _record_tools(history, allowed)
+    calls, _ = collect_tool_calls(history, days, candidates)
+    planned, applied = plan_revision(days, calls, catalog, restrictions)
+    changes = build_card_changes(
+        [
+            {"name": item["function"], "args": item["args"]}
+            for item in applied
+            if item["function"] in ("adjust_intensity", "replace_exercise")
+        ],
+        ref_names,
+    )
+    removed: dict[int, list[str]] = {}
+    for item in applied:
+        if item["function"] != "enforce_contraindication":
+            continue
+        args = item["args"]
+        order = args["day_order"]
+        if args.get("removed"):
+            removed.setdefault(order, []).append(args["exercise_name"])
+        else:
+            changes.append(
+                {
+                    "what": f"Day {order} · {args['exercise_name']} {args['sets_after']}세트",
+                    "why": "주의 부위의 부담을 줄이기 위해 세트 수를 줄여요.",
+                }
+            )
+    for day in planned:
+        order = day["day_order"]
+        names = removed.get(order)
+        if names:
+            action = f"운동 {len(names)}개 제외" if day["exercises"] else "휴식일로 변경"
+            changes.append(
+                {"what": f"Day {order} · {action}", "why": "제외 대상  ·  " + ", ".join(names)}
+            )
+
+    parts = [f for f in restrictions if f.get("severity") == "BLOCK"] if removed else flags
+    area = "·".join(dict.fromkeys(str(f["body_part"]) for f in parts)) or "해당 부위"
+    if removed:
+        reply = f"{area}에 부담을 줄 수 있는 근력 운동을 제외하는 조정안을 준비했어요."
+        summary = (
+            "아래 내용을 적용하면 제외 대상만 있는 날은 휴식일로 바뀌어요."
+            if any(d["day_order"] in removed and not d["exercises"] for d in planned)
+            else "적용하면 아래 운동을 루틴에서 제외해요."
+        )
+    elif changes:
+        reply = f"{area} 주의 정보를 반영해 조정안을 준비했어요."
+        summary = "적용하면 아래와 같이 운동 구성이 바뀌어요."
+    else:
+        reply = f"{area} 주의 정보를 확인했어요."
+        summary = "자동으로 조정할 운동을 찾지 못해 현재 루틴은 변경되지 않아요."
+        # 앱은 changes가 비면 '그대로 유지해도 좋아요'를 표시한다.
+        changes.append({"what": f"{area} 주의 부위 등록", "why": "통증이 있는 동작은 피해주세요."})
+    card = {"summary": f"{summary} {_SAFETY_FOOTER}", "changes": changes}
+    _record_tools(history, [{"name": "finalize_revision", "args": card}])
+    history.append({"role": "assistant", "content": reply})
+    return {
+        "reply": reply,
+        "messages": history,
+        "tool_events": allowed,
+        "finalized": card,
+        "turn": turn,
+        "max_turns": MAX_TURNS,
+    }
 
 
 def collect_tool_calls(
@@ -737,6 +855,7 @@ async def chat_turn(
     turn_start = len(llm_messages)
     rejected_replacement = False
     retry_replacement = False
+    blocked = contraindication.blocked_slots(days, contraindications)
 
     # 도구 호출 → 결과 반환 → 재호출 루프. 한 턴에 최대 3라운드 —
     # 코치가 flag + replace + finalize 를 연달아 부르는 케이스까지 커버한다.
@@ -816,6 +935,18 @@ async def chat_turn(
                     "tool_call_id": tc.id,
                     "content": json.dumps(result, ensure_ascii=False),
                 }
+            )
+
+        # 한 응답에 flag와 교체가 함께 올 수 있어 순서와 무관하게 한 번에 판정한다.
+        flags = [e["args"] for e in tool_events if e["name"] == "flag_contraindication"]
+        new_block = any(f["severity"] == "BLOCK" for f in flags)
+        if (
+            new_block
+            or (flags and rejected_replacement)
+            or (blocked and (tool_events or finalized is not None or rejected_replacement))
+        ):
+            return _restriction_response(
+                messages, tool_events, days, catalog, candidates, contraindications, ref_names, turn
             )
 
         if finalized is not None and reply and not retry_replacement:
